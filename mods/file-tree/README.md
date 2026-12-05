@@ -140,7 +140,7 @@ history  12 prompts                        ↑6
 | `⑂ branched here` | where `/branch` made this conversation |
 | `↑6 ↓2` | prompts above and below the ones in view |
 
-Click a prompt to open it: its whole text shows, then the start of Claude's answer after `⏺`. Click it again to close it. With the pane focused, `c` puts the cursor in the history: `j` / `k` (or `n` / `p`) step to the next or earlier prompt, `l` opens it, `h` closes it (and again goes back to the tree), `a` puts the prompt back in the prompt box to edit or ask again, `y` copies it, `x` or `f` returns to the latest. The transcript itself does not scroll: a mod cannot move it.
+Click a prompt to open it: its whole text shows, then the start of Claude's answer after `⏺`. Click it again to close it. With the pane focused, `c` puts the cursor in the history: `j` / `k` (or `n`) step to the next or earlier prompt, `l` opens it, `h` closes it (and again goes back to the tree), `a` puts the prompt back in the prompt box to edit or ask again, `y` copies it, `x` or `f` returns to the latest. The transcript itself does not scroll: a mod cannot move it.
 
 In the band layout the history shows the latest three prompts under the `chat` line; a click opens one there the same way.
 
@@ -198,35 +198,53 @@ Claude's file tools (Read, Write, Edit, Grep, Glob) are tracked exactly. For a s
 
 It follows simple variables (`D=~/proj; cat $D/x`), skips heredoc bodies, and only counts paths that exist (or, for a write, whose folder exists). A command it cannot read (`$(...)`, globs, unset variables) is left out; the tree still re-lists after it runs.
 
-## Exploring and searching
+## Browsing, searching and previewing
 
-Focus the pane (`ctrl+x` then `tab`) and its keys show along the bottom. The first one you press takes the tree over from Claude: it stops following Claude's activity, the header says `exploring`, and a highlighted row is your cursor. Claude's badges and marks still show. `f` hands the tree back to Claude.
+**Click a row** to browse. You don't need to focus the pane first. The first click takes the tree over from Claude: it stops following Claude's activity, the header says `exploring`, the chats and prompt history shrink to one line each, and the git graph steps aside, to give the tree, results and preview more room. Claude's badges and marks still show. `f` hands the tree back to Claude.
 
-| Key | Tree | Search results |
-| --- | --- | --- |
-| `j` / `k` | cursor down / up | next / previous matching line |
-| `l` | open the folder; on a file, open it in vim | open the line in vim |
-| `h` | close the folder (or the one holding the cursor) | back to the tree |
-| `e` | open the file in vim | open the file in vim at that line |
-| `a` | put `@path` in the prompt, for Claude | put `@path (line N)` in the prompt |
-| `n` / `p` | next / previous file Claude read or changed | first line of the next / previous file |
-| `g` | grep: type a pattern, Enter searches the folder shown (empty cancels) | |
-| `t` | switch the cursor between the tree and the results | |
-| `c` | switch the cursor between the tree and the prompt history (see [History](#history)) | |
-| `x` | clear the search | |
-| `f` | follow Claude again | |
+| Click on | Does |
+| --- | --- |
+| a folder | opens or closes it |
+| a file | shows it in the preview |
+| the same file again | opens it in your editor |
+| `N more` | lists every entry of that folder |
+| a search result | previews it at that line; again opens it there |
 
-**Search** uses `rg` (smart case, `.gitignore` respected), else `grep -r`, and lists every matching line under its file, up to 50 per file and 500 in all. The results take the lower part of the tree's room. `/file-tree grep <pattern>` does the same from the prompt.
+Keyboard users can focus the pane (`ctrl+x` then `tab`). Tab walks the rows and Enter presses one, or use the keys:
+
+| Key | Does |
+| --- | --- |
+| `s` | search (below) |
+| `j` / `k` | cursor down / up, in the tree or the results |
+| `l` | open the folder, or open the file in your editor |
+| `h` | close the folder; at the top of the tree, move up to the folder above |
+| `e` | open the file in your editor (at the line, for a search result) |
+| `d` / `u` | scroll the preview half a screen down / up |
+| `m` | markdown: switch the preview between rendered and source |
+| `a` | put `@path` in the prompt, for Claude |
+| `n` | next file Claude read or changed, or the next file in the results |
+| `t` | move the cursor between the tree and the results |
+| `c` | move the cursor between the tree and the prompt history (see [History](#history)) |
+| `y` | copy the prompt under the history's cursor |
+| `x` | clear the search |
+| `f` | follow Claude again |
+
+**Search** is one field. As you type, it lists the files whose **names** match. Matching is fuzzy: `fcst` finds `forecast.ts`, and matches in the file's own name rank first. Press **Enter** to also list every **line** inside files that contains the text. That search is plain text and smart case, uses `rg` (respecting `.gitignore`) and falls back to `grep -r`. An empty Enter cancels. `/file-tree find <text>` does the same from the prompt, and `/file-tree grep <regex>` runs a regular-expression line search.
+
+**The preview** shows the file under the cursor, or the search result under it, below the tree. Code and text show with line numbers, and a search result's line is highlighted. Files over 1 MB, binary files and unreadable files show a note instead.
+
+**Markdown files are drawn**, not shown as source: headings with their level marked, `☑`/`☐` task boxes, bullets and numbered lists with wrapped lines hanging under their text, quotes, rules, tables, fenced code blocks, and inline **bold**, *italic*, `code`, ~~strike~~ and links. The header shows the heading count and the reading time. Press `m` to see the source.
 
 **Claude's searches show there too.** When Claude runs Grep, or a shell command running `grep` or `rg` on files, the mod runs the same search again and lists the lines under `claude grep`. Claude's search never replaces one of yours while your cursor is in the results.
 
-**Vim** opens beside Claude Code, never inside it, since a mod has no terminal of its own. Inside tmux it opens in a new tmux window. Under WSL it opens in a new Windows Terminal tab. Elsewhere a toast gives the `vim +N path` command to run. `$VISUAL` or `$EDITOR` replaces vim (for example `EDITOR=nvim`).
+**Your editor**: files open in **VS Code** at the line (`code -g file:line`) when its `code` command is found, on the PATH or, under WSL, in VS Code's usual Windows install. Set `FILE_TREE_EDITOR=vim` to use vim instead. Vim (or `$VISUAL`, `$EDITOR`) opens beside Claude Code, never inside it, since a mod has no terminal of its own: in a new tmux window inside tmux, in a new Windows Terminal tab under WSL, and elsewhere a toast gives the command to run.
 
 ## Commands and keys
 
 - `/file-tree side`: the docked side pane (the default)
 - `/file-tree band`: a horizontal band above the prompt; the choice is remembered across sessions
-- `/file-tree grep <pattern>`: search the folder shown and list the lines in the pane
+- `/file-tree find <text>`: search the folder shown for file names and lines holding the text
+- `/file-tree grep <regex>`: search the folder shown for lines matching a regular expression
 
 Keys (Control, not Cmd, on a Mac):
 

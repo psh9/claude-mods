@@ -19,6 +19,25 @@ const DIRS: Record<string, { name: string; kind: 'file' | 'dir' }[]> = {
   '/Users/me/proj/src': [{ name: 'main.py', kind: 'file' }, { name: 'util.py', kind: 'file' }],
 }
 
+const TEXTS: Record<string, string> = {
+  '/Users/me/proj/README.md': [
+    '# Weather',
+    '',
+    'A **small** app with `code` and [a link](https://example.com).',
+    '',
+    '- [x] fetch the forecast',
+    '- [ ] draw the chart',
+    '- plain bullet',
+    '',
+    '```py',
+    'print("hi")',
+    '```',
+  ].join('\n'),
+  '/Users/me/proj/src/main.py': 'def main():\n    print("hi")\n\nmain()\n',
+}
+
+const FILES = ['/Users/me/proj/README.md', '/Users/me/proj/src/main.py', '/Users/me/proj/src/util.py'].join('\n')
+
 type Ran = { argv: readonly string[] }
 
 const engine = (on: Parameters<Parameters<typeof test>[1]>[1], runs: Ran[], stdout: string) => {
@@ -37,17 +56,19 @@ const engine = (on: Parameters<Parameters<typeof test>[1]>[1], runs: Ran[], stdo
   on('fs.stat', (_, e) => ({
     value: { kind: DIRS[e.path] !== undefined ? 'dir' : 'file', size: 0, mtimeMs: 0, isLink: false },
   }))
+  on('fs.read', (_, e) => ({ value: TEXTS[e.path] ?? '' }))
   on('fs.list', (_, e) => ({
     value: (DIRS[e.path] ?? []).map(one => ({ ...one, size: 0, mtimeMs: 0, isLink: false })),
   }))
   on('process.run', (_, e) => {
     runs.push({ argv: e.argv })
-    const isSearch = e.argv[0] === 'rg'
+    const isList = e.argv[0] === 'rg' && e.argv.includes('--files')
+    const isSearch = e.argv[0] === 'rg' && !isList
 
     return {
       value: {
         exitCode: e.argv[0] === 'git' ? 1 : 0,
-        stdout: isSearch ? stdout : e.argv[0] === 'sh' ? 'tmux\n' : '',
+        stdout: isList ? FILES : isSearch ? stdout : e.argv[0] === 'sh' ? 'tmux\n' : '',
         stderr: '',
         isStdoutTruncated: false,
         isStderrTruncated: false,
@@ -65,7 +86,7 @@ const HITS = [
 const start = ($: Parameters<Parameters<typeof test>[1]>[0]) =>
   $.session.start({ cwd: '/Users/me/proj', surface: 'terminal', isInteractive: true })
 
-test('j and l walk into a folder, e opens the file in vim', async ($, on) => {
+test('j and l walk into a folder, e opens the file in the editor', async ($, on) => {
   const runs: Ran[] = []
   engine(on, runs, '')
   await start($)
@@ -89,19 +110,22 @@ test('j and l walk into a folder, e opens the file in vim', async ($, on) => {
   await ui.unmount()
 })
 
-test('g asks for a pattern and lists its lines; n goes to the next file', async ($, on) => {
+test('s searches names and lines; n goes to the next file', async ($, on) => {
   const runs: Ran[] = []
   engine(on, runs, HITS)
   await start($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
 
-  await ui.press({ key: 'key:g' })
-  await ui.input({ key: 'grep', text: 'main' })
-  const rg = runs.find(run => run.argv[0] === 'rg')
+  await ui.press({ key: 'key:s' })
+  await ui.input({ key: 'search', text: 'main' })
+  const rg = runs.find(run => run.argv[0] === 'rg' && !run.argv.includes('--files'))
   expect(rg?.argv.slice(-3)).toEqual(['main', '--', '/Users/me/proj'])
-  expect((await ui.find({ type: 'Text', text: /3 in 2 files/ }))?.text).toBe('3 in 2 files')
+  expect(rg?.argv).toContain('-F')
+  expect((await ui.find({ type: 'Text', text: /3 in 2 files/ }))?.text).toBe('1 name · 3 in 2 files')
   expect((await ui.find({ type: 'Text', text: /^src\/util\.py$/ }))?.text).toBe('src/util.py')
 
+  // The name match comes first; n walks to the next file's lines.
+  await ui.press({ key: 'key:n' })
   await ui.press({ key: 'key:n' })
   await ui.press({ key: 'key:e' })
   const editor = runs.find(run => run.argv[0] === 'sh')
@@ -145,4 +169,54 @@ test("Claude's rg command is read for its pattern and folder", async ($, on) => 
 
   const rg = runs.find(run => run.argv[0] === 'rg')
   expect(rg?.argv.slice(-3)).toEqual(['def main', '--', '/Users/me/proj/src'])
+})
+
+test('typing in the search field lists matching file names as it goes', async ($, on) => {
+  const runs: Ran[] = []
+  engine(on, runs, '')
+  await start($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'key:s' })
+  await ui.input({ key: 'search', text: 'util', kind: 'change' })
+  expect((await ui.find({ type: 'Text', text: /^util\.py$/ }))?.text).toBe('util.py')
+  expect(runs.some(run => run.argv[0] === 'rg' && !run.argv.includes('--files'))).toBe(false)
+  await ui.unmount()
+})
+
+test('a click opens a folder, previews a file, and a second click opens it', async ($, on) => {
+  const runs: Ran[] = []
+  engine(on, runs, '')
+  await start($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, isFocused: false } })
+
+  await ui.press({ key: 'row:/Users/me/proj/src' })
+  expect((await ui.find({ type: 'Text', text: /main\.py/ }))?.text).toBe('│ ├ main.py')
+  await ui.press({ key: 'row:/Users/me/proj/src/main.py' })
+  expect((await ui.find({ type: 'Text', text: /^1–5 of 5$/ }))?.text).toBe('1–5 of 5')
+  expect(await ui.find({ type: 'Text', text: /def main/ })).toBeDefined()
+  expect(runs.some(run => run.argv[0] === 'sh')).toBe(false)
+
+  await ui.press({ key: 'row:/Users/me/proj/src/main.py' })
+  const editor = runs.find(run => run.argv[0] === 'sh')
+  expect(editor?.argv.slice(-3)).toEqual(['/Users/me/proj/src/main.py', '1', '/Users/me/proj/src'])
+  await ui.unmount()
+})
+
+test('a markdown file previews drawn, m shows its source', async ($, on) => {
+  const runs: Ran[] = []
+  engine(on, runs, '')
+  await start($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row:/Users/me/proj/README.md' })
+  expect(await ui.find({ type: 'Text', text: /^█ $/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^☑ $/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^☐ $/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^a link$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /1 heading · 1 min read/ })).toBeDefined()
+
+  await ui.press({ key: 'key:m' })
+  expect(await ui.find({ type: 'Text', text: /^# Weather$/ })).toBeDefined()
+  await ui.unmount()
 })

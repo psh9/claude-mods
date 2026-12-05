@@ -81,6 +81,34 @@ const engine = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
   on('fs.list', (_, e) => ({
     value: (DIRS[e.path] ?? []).map(one => ({ ...one, size: 0, mtimeMs: 0, isLink: false })),
   }))
+  on('fs.read', (_, e) => ({ value: TEXTS[e.path] ?? '' }))
+  on('ui.focus', () => ({ value: {} }))
+  on('ui.toast', () => ({ value: undefined }))
+}
+
+const TEXTS: Record<string, string> = {
+  [`${ROOT}/docs/api.md`]: [
+    '# Forecast API',
+    '',
+    'The client wraps the **Open-Meteo** endpoint and keeps a short `cache` so a chart redraw never calls out twice. See [the docs](https://open-meteo.com).',
+    '',
+    '## Calls',
+    '',
+    '- `forecast(lat, lon)` returns hourly data',
+    '- `current(lat, lon)` returns the reading now',
+    '  - retried once on a 503',
+    '',
+    '## To do',
+    '',
+    '- [x] Retry on 503',
+    '- [ ] Cache for ten minutes',
+    '',
+    '> Rate limit: 10,000 calls a day.',
+    '',
+    '```ts',
+    "const data = await forecast(43.7, -79.4)",
+    '```',
+  ].join('\n'),
 }
 
 const SITE = { isFocused: false, scroll: { offset: 0, bodyRows: 30 }, view: {} }
@@ -183,4 +211,15 @@ test('scene: the band above the prompt', async ($, on) => {
   await $.tool.call({ tool: 'Bash', command: `cd ${ROOT} && npm test -- tests/cache.test.ts` })
   print('band', tree)
   expect(tree).toBeDefined()
+})
+
+test('scene: browsing, with a markdown file in the preview', async ($, on) => {
+  engine(on)
+  on('tool.call', () => ({ result: '' }))
+  await work($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: `row:${ROOT}/docs` })
+  await ui.press({ key: `row:${ROOT}/docs/api.md` })
+  print('preview', await ui.drawn())
+  await ui.unmount()
 })

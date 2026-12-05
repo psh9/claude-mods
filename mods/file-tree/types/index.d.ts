@@ -77,8 +77,15 @@ export type Explore = {
   cursor: string
   // Which list the cursor keys move in.
   on: 'tree' | 'search' | 'chat'
-  // The grep field is showing.
+  // The search field is showing.
   isAsking: boolean
+  // Folders showing every entry, past the per-folder cap.
+  full: string[]
+  // The file the preview shows and its first line on screen (in drawn lines,
+  // after a markdown file's wrapping). A cursor on another file starts over.
+  preview: { path: string; top: number }
+  // Markdown previews as its source rather than drawn.
+  isRaw: boolean
 }
 
 // One prompt of this conversation and the answer Claude gave it.
@@ -88,7 +95,8 @@ export type Turn = { text: string; reply: string }
 // the mouse. `cursor` -1 is the latest; `isOpen` shows the cursor's whole.
 export type History = { turns: Turn[]; cursor: number; isOpen: boolean }
 
-// One matching line of a search.
+// One match of a search: a line in a file, or (line 0) a file whose name
+// matches.
 export type Hit = { path: string; line: number; text: string }
 
 // The last search, the person's (the pane's grep) or Claude's (Grep, or a
