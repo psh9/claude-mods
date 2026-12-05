@@ -27,9 +27,12 @@ const git = atom({ plugin: 'file-tree', key: 'git' } as const, null, {
 const chats = atom({ plugin: 'file-tree', key: 'chats' } as const, { current: '', nodes: [] }, {
   shape: 'chats-1',
 })
-const FOLLOWING: Explore = { root: null, open: [], cursor: '', on: 'tree', isAsking: false }
+const FOLLOWING: Explore = {
+  root: null, open: [], cursor: '', on: 'tree', isAsking: false,
+  full: [], preview: { path: '', top: 0 }, isRaw: false,
+}
 const explore = atom({ plugin: 'file-tree', key: 'explore' } as const, FOLLOWING, {
-  shape: 'explore-1',
+  shape: 'explore-2',
 })
 const search = atom({ plugin: 'file-tree', key: 'search' } as const, null, {
   shape: 'search-1',
@@ -106,7 +109,7 @@ const MAX_HITS = 500
 const MAX_PER_FILE = 50
 const SEARCH_SHARE = 0.4
 const SEARCH_SHARE_ON = 0.6
-const GREP_INPUT = 'grep'
+const SEARCH_INPUT = 'search'
 // Never searched into, as the tree hides them.
 // grep and rg options whose value is the next word.
 const SEARCH_VALUE_OPTIONS = new Set([
@@ -115,12 +118,25 @@ const SEARCH_VALUE_OPTIONS = new Set([
 ])
 const SEARCH_EXCLUDE = ['.git', 'node_modules', '__pycache__', '.venv', 'venv', '.next', '.cache']
 
-// Opens a file in vim (or $VISUAL, $EDITOR) beside Claude Code: in a new tmux
-// window when Claude Code runs in tmux, else a new Windows Terminal tab under
-// WSL. A mod's process has no terminal, so vim cannot run in this one.
-// Exits 3 with nowhere to open it, 4 with no editor.
+// Opens a file in VS Code at the line when its \`code\` command is found (on the
+// PATH, or VS Code's usual Windows install seen from WSL), unless
+// FILE_TREE_EDITOR=vim. Otherwise vim (or $VISUAL, $EDITOR) beside Claude
+// Code: in a new tmux window when Claude Code runs in tmux, else a new
+// Windows Terminal tab under WSL. A mod's process has no terminal, so vim
+// cannot run in this one. Exits 3 with nowhere to open it, 4 with no editor.
 const OPEN_SCRIPT = `
 file=$1 line=$2 dir=$3
+if [ "$FILE_TREE_EDITOR" != vim ]; then
+  code=$(command -v code)
+  if [ -z "$code" ] && [ -n "$WSL_DISTRO_NAME" ]; then
+    for one in /mnt/c/Users/*/AppData/Local/Programs/Microsoft\\ VS\\ Code/bin/code; do
+      [ -x "$one" ] && code=$one && break
+    done
+  fi
+  if [ -n "$code" ]; then
+    "$code" -g "$file:$line" >/dev/null 2>&1 && echo 'VS Code' && exit 0
+  fi
+fi
 ed=$(command -v "\${VISUAL:-\${EDITOR:-vim}}" || command -v vim || command -v vi) || exit 4
 if [ -n "$TMUX" ] && command -v tmux >/dev/null 2>&1; then
   tmux new-window -c "$dir" "$ed" "+$line" "$file" && echo tmux && exit 0
@@ -181,6 +197,8 @@ type Row = {
   name: string
   tone: 'dir' | 'openDir' | 'file' | 'more' | 'note'
   touched?: TouchedFile
+  // On an `N more` row: the folder whose other entries it stands for.
+  moreOf?: string
 }
 
 // One path a tool call works on, with the root the tree shows it under.
@@ -810,6 +828,7 @@ const walk = async (
   open: Set<string>,
   byPath: Map<string, TouchedFile>,
   rows: Row[],
+  full: Set<string> = new Set(),
 ) => {
   const entries = await $.fs.list(dir).catch(() => [])
   const visible = entries
@@ -823,7 +842,7 @@ const walk = async (
   const shown = visible.filter((one, index) => {
     const path = joinPath(dir, one.name)
 
-    return index < MAX_PER_DIR || open.has(path) || byPath.has(path)
+    return full.has(dir) || index < MAX_PER_DIR || open.has(path) || byPath.has(path)
   })
   const hidden = visible.length - shown.length
 
@@ -835,14 +854,14 @@ const walk = async (
       const isOpen = open.has(path)
       rows.push({ path, indent: indent + branch, name: one.name, tone: isOpen ? 'openDir' : 'dir' })
       if (isOpen) {
-        await walk($, path, indent + (isLast ? '  ' : '│ '), open, byPath, rows)
+        await walk($, path, indent + (isLast ? '  ' : '│ '), open, byPath, rows, full)
       }
     } else {
       rows.push({ path, indent: indent + branch, name: one.name, tone: 'file', touched: byPath.get(path) })
     }
   }
   if (hidden > 0) {
-    rows.push({ path: '', indent: `${indent}└ `, name: `${hidden} more`, tone: 'more' })
+    rows.push({ path: '', indent: `${indent}└ `, name: `${hidden} more`, tone: 'more', moreOf: dir })
   }
 }
 
@@ -1252,7 +1271,7 @@ const treeModel = async ($: EngineInterface) => {
     }
   }
   const rows: Row[] = []
-  await walk($, root, '', open, new Map(here.map(one => [one.path, one])), rows)
+  await walk($, root, '', open, new Map(here.map(one => [one.path, one])), rows, new Set(walking.full))
   const focus = walking.root !== null ? walking.cursor : active.at(-1)?.path ?? last?.path
 
   return { root, here, touched, open, rows, focus, walking }
@@ -1261,7 +1280,7 @@ const treeModel = async ($: EngineInterface) => {
 // The tree of the folder the latest activity is in, its rows windowed to
 // the room, with the header and footer around it.
 const drawTree = async ($: EngineInterface, e: RenderEvent, width: number, room: number) => {
-  const { Box, Text } = $.ui.resolve(e)
+  const { Box, Button, Text } = $.ui.resolve(e)
   const { active, last } = await read($, activity)
   const now = await $.clock.now()
   const { root, here, touched, rows, focus, walking } = await treeModel($)
@@ -1295,21 +1314,31 @@ const drawTree = async ($: EngineInterface, e: RenderEvent, width: number, room:
         ? { text: `${letter}${times > 1 ? times : ''}`, color: changeColor(file) }
         : undefined
 
+    const label = (
+      <Text wrap="truncate-end">
+        <Text color={C.line}>{row.indent}</Text>
+        {icon !== '' && <Text color={row.tone === 'openDir' ? C.blue : C.comment}>{icon}</Text>}
+        <Text
+          color={nameColor}
+          bold={isCursor || row.tone === 'openDir' || running !== undefined || isRecent
+            || (file !== undefined && file.kind !== 'read')}
+        >
+          {row.name}
+        </Text>
+      </Text>
+    )
+    // A click (or Tab onto it and Enter) selects the row: a folder opens or
+    // closes, a file previews, a second press on it opens it in the editor.
+    const moreOf = row.moreOf
+    const pressable = row.path !== ''
+      ? <Button key={`row:${row.path}`} label={row.name} plain onPress={() => void pressRow($, row.path, row.tone)}>{label}</Button>
+      : moreOf !== undefined
+        ? <Button key={`more:${moreOf}`} label={row.name} plain onPress={() => void showAll($, moreOf)}>{label}</Button>
+        : label
+
     return (
       <Box flexDirection="row" justifyContent="space-between" width={width} backgroundColor={background}>
-        <Box flexShrink={1}>
-          <Text wrap="truncate-end">
-            <Text color={C.line}>{row.indent}</Text>
-            {icon !== '' && <Text color={row.tone === 'openDir' ? C.blue : C.comment}>{icon}</Text>}
-            <Text
-              color={nameColor}
-              bold={isCursor || row.tone === 'openDir' || running !== undefined || isRecent
-                || (file !== undefined && file.kind !== 'read')}
-            >
-              {row.name}
-            </Text>
-          </Text>
-        </Box>
+        <Box flexShrink={1}>{pressable}</Box>
         {mark !== undefined && (
           <Box flexShrink={0} paddingLeft={1}>
             {running !== undefined
@@ -1376,10 +1405,82 @@ const parseHits = (stdout: string): Hit[] => {
   return hits
 }
 
-type SearchAsk = { pattern: string; path: string; by: Search['by']; glob?: string; ignoreCase?: boolean }
+type SearchAsk = {
+  pattern: string
+  path: string
+  by: Search['by']
+  glob?: string
+  ignoreCase?: boolean
+  // The pattern is plain text, not a regular expression: the person's.
+  isFixed?: boolean
+  // File-name matches, listed before the lines.
+  names?: Hit[]
+}
+
+// Every file under a folder, kept a short while so typing in the search field
+// matches names without listing the folder again on each key.
+const FILES_FRESH_MS = 20000
+const MAX_FILES = 20000
+const MAX_NAME_HITS = 40
+const fileLists = new Map<string, { at: number; paths: string[] }>()
+
+const listFiles = async ($: EngineInterface, root: string) => {
+  const now = await $.clock.now()
+  const kept = fileLists.get(root)
+  if (kept !== undefined && now - kept.at < FILES_FRESH_MS) return kept.paths
+  const missing = { exitCode: 127, stdout: '', stderr: '' }
+  let ran = await $.process.run(['rg', '--files', '--color=never', '--sort=path', root], { cwd: root, timeoutMs: 10000 })
+    .catch(() => missing)
+  if (ran.exitCode === 127) {
+    const prune = SEARCH_EXCLUDE.flatMap(dir => ['-name', dir, '-o']).slice(0, -1)
+    ran = await $.process.run(['find', root, '(', ...prune, ')', '-prune', '-o', '-type', 'f', '-print'], { cwd: root, timeoutMs: 10000 })
+      .catch(() => missing)
+  }
+  const paths = ran.stdout.split('\n').filter(line => line !== '').slice(0, MAX_FILES)
+  fileLists.set(root, { at: now, paths })
+
+  return paths
+}
+
+// How well `query` matches a path, its letters in order (case ignored):
+// higher for letters in the file's own name, in a run, or at a word's start;
+// undefined when they are not all there.
+const fuzzyScore = (query: string, path: string): number | undefined => {
+  const q = query.toLowerCase().replace(/\s+/g, '')
+  if (q === '') return undefined
+  const p = path.toLowerCase()
+  const nameAt = p.lastIndexOf('/') + 1
+  let score = 0
+  let at = -1
+  let run = 0
+  for (const ch of q) {
+    const found = p.indexOf(ch, at + 1)
+    if (found < 0) return undefined
+    run = found === at + 1 ? run + 1 : 0
+    score += 1 + run * 2 + (found >= nameAt ? 2 : 0) + ('/._- '.includes(p[found - 1] ?? '/') ? 3 : 0)
+    at = found
+  }
+  // A plain substring of the name wins outright.
+  if (p.slice(nameAt).includes(q)) score += 20
+  else if (p.includes(q)) score += 8
+
+  return score - path.length / 100
+}
+
+const nameHits = async ($: EngineInterface, root: string, query: string): Promise<Hit[]> => {
+  if (query.trim() === '') return []
+  const scored: { path: string; score: number }[] = []
+  for (const path of await listFiles($, root)) {
+    const score = fuzzyScore(query, relative(path, root))
+    if (score !== undefined) scored.push({ path, score })
+  }
+
+  return scored.sort((a, b) => b.score - a.score).slice(0, MAX_NAME_HITS)
+    .map(one => ({ path: one.path, line: 0, text: '' }))
+}
 
 // Lists every line matching `pattern` under `path` with rg, else grep, and
-// shows them in the pane.
+// shows them in the pane, after any file-name matches.
 const runSearch = async ($: EngineInterface, ask: SearchAsk) => {
   const root = await $.fs.stat(ask.path).then(stat => (stat.kind === 'dir' ? ask.path : parentOf(ask.path)))
     .catch(() => parentOf(ask.path))
@@ -1387,20 +1488,23 @@ const runSearch = async ($: EngineInterface, ask: SearchAsk) => {
     'rg', '--line-number', '--no-heading', '--null', '--color=never', '--sort=path',
     '--max-columns=300', '--max-columns-preview', `--max-count=${MAX_PER_FILE}`,
     ask.ignoreCase === true ? '-i' : '--smart-case',
+    ...(ask.isFixed === true ? ['-F'] : []),
     ...(ask.glob === undefined ? [] : ['--glob', ask.glob]),
     '-e', ask.pattern, '--', ask.path,
   ]
   const grep = [
     'grep', '-rnIZ', `--max-count=${MAX_PER_FILE}`,
     ...SEARCH_EXCLUDE.map(dir => `--exclude-dir=${dir}`),
-    ...(ask.ignoreCase === true ? ['-i'] : []),
+    ...(ask.isFixed === true ? ['-F', '-i'] : []),
+    ...(ask.ignoreCase === true && ask.isFixed !== true ? ['-i'] : []),
     ...(ask.glob === undefined ? [] : [`--include=${ask.glob}`]),
     '-e', ask.pattern, '--', ask.path,
   ]
   const missing = { exitCode: 127, stdout: '', stderr: '' }
   let ran = await $.process.run(rg, { cwd: root, timeoutMs: 15000 }).catch(() => missing)
   if (ran.exitCode === 127) ran = await $.process.run(grep, { cwd: root, timeoutMs: 15000 }).catch(() => missing)
-  const hits = parseHits(ran.stdout)
+  const names = ask.names ?? []
+  const hits = [...names, ...parseHits(ran.stdout)]
   const error = ran.exitCode > 1 && hits.length === 0
     ? ran.stderr.split('\n').find(line => line.trim() !== '') ?? `search failed (${ran.exitCode})`
     : ''
@@ -1409,8 +1513,8 @@ const runSearch = async ($: EngineInterface, ask: SearchAsk) => {
     pattern: ask.pattern,
     root,
     by: ask.by,
-    hits: hits.slice(0, MAX_HITS),
-    isTruncated: hits.length > MAX_HITS,
+    hits: hits.slice(0, MAX_HITS + names.length),
+    isTruncated: hits.length > MAX_HITS + names.length,
     cursor: 0,
     error,
     at,
@@ -1467,7 +1571,8 @@ const openInEditor = async ($: EngineInterface, path: string, line: number) => {
   ).catch(() => ({ exitCode: 1, stdout: '', stderr: 'sh did not run' }))
   const where = ran.stdout.trim()
   $.ui.toast(
-    ran.exitCode === 0 ? `Opened ${relative(path, cwd)} in vim (${where})`
+    ran.exitCode === 0 && where === 'VS Code' ? `Opened ${relative(path, cwd)} in VS Code`
+    : ran.exitCode === 0 ? `Opened ${relative(path, cwd)} in vim (${where})`
       : ran.exitCode === 3 ? `No tmux or Windows Terminal to open vim in. Run: vim +${line} ${tildify(path)}`
         : ran.exitCode === 4 ? 'No vim found ($VISUAL, $EDITOR, vim or vi)'
           : `vim did not open: ${ran.stderr.trim() || `exit ${ran.exitCode}`}`,
@@ -1552,7 +1657,8 @@ const openRow = async ($: EngineInterface) => {
   await update($, explore, now => ({ ...now, open: [...new Set([...now.open, row.path])] }))
 }
 
-// h: closes the folder under the cursor, else the one holding it.
+// h: closes the folder under the cursor, else the one holding it; at the top
+// of the tree, the tree moves up to the folder above.
 const closeRow = async ($: EngineInterface) => {
   if (await inChat($)) {
     const { isOpen } = await read($, history)
@@ -1567,9 +1673,14 @@ const closeRow = async ($: EngineInterface) => {
     return
   }
   const { model, row } = await rowAtCursor($)
-  if (row === undefined) return
-  const target = row.tone === 'openDir' ? row.path : parentOf(row.path)
-  if (target === model.root || !isUnder(target, model.root)) return
+  const target = row === undefined ? model.root : row.tone === 'openDir' ? row.path : parentOf(row.path)
+  if (target === model.root || !isUnder(target, model.root)) {
+    if (model.root === '/') return
+    const up = parentOf(model.root)
+    await update($, explore, now => ({ ...now, root: up, cursor: model.root, open: [...now.open, model.root] }))
+
+    return
+  }
   await update($, explore, now => ({
     ...now,
     cursor: target,
@@ -1582,13 +1693,49 @@ const editHere = async ($: EngineInterface) => {
   if (await inChat($)) return $.ui.toast('A prompt, not a file: a puts it back in the prompt box')
   if (await inSearch($)) {
     const hit = await hitAtCursor($)
-    if (hit !== undefined) await openInEditor($, hit.path, hit.line)
+    if (hit !== undefined) await openInEditor($, hit.path, Math.max(1, hit.line))
 
     return
   }
   const { row } = await rowAtCursor($)
   if (row?.tone === 'file') await openInEditor($, row.path, 1)
   else $.ui.toast('Not a file: l opens a folder')
+}
+
+// A click on a tree row: the cursor goes there; a folder opens or closes, a
+// file shows in the preview, and a second press on the same file opens it.
+const pressRow = async ($: EngineInterface, path: string, tone: Row['tone']) => {
+  const before = await takeTree($)
+  const wasHere = before.cursor === path && before.on === 'tree'
+  if (tone === 'openDir') {
+    await update($, explore, (now): Explore => ({
+      ...now, cursor: path, on: 'tree', open: now.open.filter(dir => !isUnder(dir, path)),
+    }))
+  } else if (tone === 'dir') {
+    await update($, explore, (now): Explore => ({ ...now, cursor: path, on: 'tree', open: [...new Set([...now.open, path])] }))
+  } else {
+    await update($, explore, (now): Explore => ({ ...now, cursor: path, on: 'tree' }))
+    if (wasHere) await openInEditor($, path, 1)
+  }
+}
+
+// A click on an `N more` row: that folder lists every entry.
+const showAll = async ($: EngineInterface, dir: string) => {
+  await takeTree($)
+  await update($, explore, now => ({ ...now, full: [...new Set([...now.full, dir])] }))
+}
+
+// A click on a search hit: the cursor goes there, a second press opens it.
+const pressHit = async ($: EngineInterface, index: number) => {
+  await takeTree($)
+  const found = await read($, search)
+  const hit = found?.hits[index]
+  if (found === null || hit === undefined) return
+  const walking = await read($, explore)
+  const wasHere = walking.on === 'search' && found.cursor === index
+  await update($, search, now => (now === null ? now : { ...now, cursor: index }))
+  await update($, explore, (now): Explore => ({ ...now, on: 'search' }))
+  if (wasHere) await openInEditor($, hit.path, Math.max(1, hit.line))
 }
 
 // a: an @-mention of the file under the cursor in the prompt, for Claude.
@@ -1604,7 +1751,7 @@ const mentionHere = async ($: EngineInterface) => {
   const hit = (await inSearch($)) ? await hitAtCursor($) : undefined
   const path = hit?.path ?? (await rowAtCursor($)).row?.path
   if (path === undefined) return
-  const text = `@${relative(path, cwd)}${hit === undefined ? '' : ` (line ${hit.line})`} `
+  const text = `@${relative(path, cwd)}${hit === undefined || hit.line === 0 ? '' : ` (line ${hit.line})`} `
   const filled = await $.prompt.fill({ text, mode: 'insert' }).catch(() => ({ isFilled: false }))
   if (!filled.isFilled) $.ui.toast(`Could not reach the prompt: ${text}`)
 }
@@ -1646,16 +1793,40 @@ const jumpFile = async ($: EngineInterface, by: 1 | -1) => {
   await update($, explore, now => ({ ...now, cursor: next, open: [...new Set([...now.open, ...dirs])] }))
 }
 
-const askGrep = async ($: EngineInterface) => {
+// s: the search field. Typing lists the files whose names match, as it goes;
+// Enter adds the lines in files that hold the text.
+const askSearch = async ($: EngineInterface) => {
   await takeTree($)
   await update($, explore, now => ({ ...now, isAsking: true }))
-  await $.ui.focus({ requestId: PANE, key: GREP_INPUT }).catch(() => undefined)
+  await $.ui.focus({ requestId: PANE, key: SEARCH_INPUT }).catch(() => undefined)
 }
 
-const submitGrep = async ($: EngineInterface, pattern: string) => {
-  const walking = await update($, explore, now => ({ ...now, isAsking: false }))
-  if (pattern.trim() === '') return
-  await runSearch($, { pattern, path: walking.root ?? cwd, by: 'person' })
+// Each change of the field: the name matches so far, newest typing wins.
+let typed = 0
+const typeSearch = async ($: EngineInterface, query: string) => {
+  const mine = ++typed
+  const walking = await read($, explore)
+  const root = walking.root ?? cwd
+  const names = await nameHits($, root, query)
+  if (mine !== typed) return
+  if (query.trim() === '') {
+    await update($, search, now => (now?.by === 'person' ? null : now))
+
+    return
+  }
+  const at = await $.clock.now()
+  await update($, search, () => ({
+    pattern: query, root, by: 'person', hits: names, isTruncated: false, cursor: 0, error: '', at,
+  }))
+}
+
+// Runs the search for `query` in the folder shown: names, then lines.
+const findAll = async ($: EngineInterface, query: string) => {
+  typed++
+  const walking = await read($, explore)
+  const root = walking.root ?? cwd
+  const names = await nameHits($, root, query)
+  await runSearch($, { pattern: query, path: root, by: 'person', isFixed: true, names })
   await update($, explore, (now): Explore => ({ ...now, on: 'search' }))
 }
 
@@ -1674,9 +1845,55 @@ const copyTurn = async ($: EngineInterface) => {
   $.ui.toast(copied.isCopied ? 'Prompt copied' : 'Could not copy the prompt')
 }
 
+const submitSearch = async ($: EngineInterface, query: string) => {
+  await update($, explore, now => ({ ...now, isAsking: false }))
+  if (query.trim() === '') {
+    typed++
+    await update($, search, now => (now?.by === 'person' ? null : now))
+
+    return
+  }
+  await findAll($, query.trim())
+}
+
+// The file the preview shows: the search hit under the cursor while the
+// cursor is in the results, else the tree's cursor on a file; with the line
+// to start near. Nothing while the tree follows Claude.
+const previewTarget = async ($: EngineInterface): Promise<{ path: string; line: number } | undefined> => {
+  const walking = await read($, explore)
+  if (walking.root === null || walking.on === 'chat') return undefined
+  if (await inSearch($)) {
+    const hit = await hitAtCursor($)
+
+    return hit === undefined ? undefined : { path: hit.path, line: hit.line }
+  }
+  if (walking.cursor === '') return undefined
+  const isFile = await $.fs.stat(walking.cursor).then(stat => stat.kind === 'file').catch(() => false)
+
+  return isFile ? { path: walking.cursor, line: 0 } : undefined
+}
+
+// d and u: the preview half a screen down or up, within what the last drawing
+// of it held.
+const scrollPreview = async ($: EngineInterface, by: 1 | -1) => {
+  const target = await previewTarget($)
+  if (target === undefined) return $.ui.toast('Nothing in the preview: put the cursor on a file')
+  if (drawn.path !== target.path) return
+  const step = Math.max(1, Math.floor(drawn.room / 2))
+  const top = Math.min(Math.max(0, drawn.total - drawn.room), Math.max(0, drawn.top + by * step))
+  await update($, explore, now => ({ ...now, preview: { path: target.path, top } }))
+}
+
+// m: a markdown file drawn, or its source.
+const toggleRaw = async ($: EngineInterface) => {
+  await takeTree($)
+  const walking = await update($, explore, now => ({ ...now, isRaw: !now.isRaw, preview: { path: '', top: 0 } }))
+  $.ui.toast(walking.isRaw ? 'Markdown shown as source' : 'Markdown shown drawn')
+}
+
 const toggleList = async ($: EngineInterface) => {
   const found = await read($, search)
-  if (found === null) return $.ui.toast('No search yet: g to grep')
+  if (found === null) return $.ui.toast('No search yet: s to search')
   await takeTree($)
   await update($, explore, (now): Explore => ({ ...now, on: now.on === 'search' ? 'tree' : 'search' }))
 }
@@ -1699,33 +1916,37 @@ const follow = async ($: EngineInterface) => {
 }
 
 const KEYS = [
+  { hotkey: 's', label: 'search' },
   { hotkey: 'j', label: 'down' },
   { hotkey: 'k', label: 'up' },
   { hotkey: 'l', label: 'open' },
-  { hotkey: 'h', label: 'close' },
-  { hotkey: 'e', label: 'vim' },
+  { hotkey: 'h', label: 'back' },
+  { hotkey: 'e', label: 'edit' },
+  { hotkey: 'd', label: 'preview ↓' },
+  { hotkey: 'u', label: 'preview ↑' },
+  { hotkey: 'm', label: 'md source' },
   { hotkey: 'a', label: '@claude' },
-  { hotkey: 'g', label: 'grep' },
-  { hotkey: 'n', label: 'next file' },
-  { hotkey: 'p', label: 'prev file' },
-  { hotkey: 't', label: 'tree/hits' },
+  { hotkey: 'n', label: 'next changed' },
+  { hotkey: 't', label: 'tree/results' },
   { hotkey: 'c', label: 'history' },
-  { hotkey: 'y', label: 'copy' },
+  { hotkey: 'y', label: 'copy prompt' },
   { hotkey: 'x', label: 'clear' },
   { hotkey: 'f', label: 'follow' },
 ] as const
 
 const pressKey = async ($: EngineInterface, hotkey: (typeof KEYS)[number]['hotkey']) => {
   switch (hotkey) {
+    case 's': return askSearch($)
     case 'j': return move($, 1)
     case 'k': return move($, -1)
     case 'l': return openRow($)
     case 'h': return closeRow($)
     case 'e': return editHere($)
+    case 'd': return scrollPreview($, 1)
+    case 'u': return scrollPreview($, -1)
+    case 'm': return toggleRaw($)
     case 'a': return mentionHere($)
-    case 'g': return askGrep($)
     case 'n': return jumpFile($, 1)
-    case 'p': return jumpFile($, -1)
     case 't': return toggleList($)
     case 'c': return toggleChat($)
     case 'y': return copyTurn($)
@@ -1744,19 +1965,20 @@ const drawKeys = async ($: EngineInterface, e: RenderEvent, width: number, isFoc
   const field = walking.isAsking && Input !== undefined
     ? [
         <Input
-          key={GREP_INPUT}
-          label="grep "
-          placeholder={`pattern, in ${tildify(walking.root ?? cwd)} (empty cancels)`}
-          submitLabel="search"
+          key={SEARCH_INPUT}
+          label="search "
+          placeholder={`file names as you type · Enter also searches inside files`}
+          submitLabel="search inside"
           autoFocus
-          onSubmit={(value: string) => void submitGrep($, value)}
+          onInput={(value: string) => void typeSearch($, value)}
+          onSubmit={(value: string) => void submitSearch($, value)}
         />,
       ]
     : []
   if (!isFocused) {
     return [
       ...field,
-      <Text color={C.comment} wrap="truncate-end">ctrl+x tab: explore · j k h l · g grep · e vim · c history</Text>,
+      <Text color={C.comment} wrap="truncate-end">click a row to browse · ctrl+x tab for keys · s search · e open in editor · c history</Text>,
     ]
   }
 
@@ -1773,26 +1995,31 @@ const drawKeys = async ($: EngineInterface, e: RenderEvent, width: number, isFoc
 // The last search's hits under their files, windowed to `room` around the
 // cursor; nothing with no search.
 const drawSearch = async ($: EngineInterface, e: RenderEvent, width: number, room: number) => {
-  const { Box, Text } = $.ui.resolve(e)
+  const { Box, Button, Text } = $.ui.resolve(e)
   const found = await read($, search)
   if (found === null || room < 2) return []
   const walking = await read($, explore)
   const isOn = walking.on === 'search'
-  const fileCount = new Set(found.hits.map(hit => hit.path)).size
+  const nameCount = found.hits.filter(hit => hit.line === 0).length
+  const lineHits = found.hits.filter(hit => hit.line > 0)
+  const fileCount = new Set(lineHits.map(hit => hit.path)).size
+  const tally = [
+    nameCount > 0 ? `${nameCount} name${nameCount === 1 ? '' : 's'}` : '',
+    lineHits.length > 0 || found.by === 'claude'
+      ? `${lineHits.length}${found.isTruncated ? '+' : ''} in ${fileCount} file${fileCount === 1 ? '' : 's'}`
+      : '',
+  ].filter(part => part !== '').join(' · ')
   const head = (
     <Box flexDirection="row" justifyContent="space-between" width={width}>
       <Box flexShrink={1}>
         <Text wrap="truncate-end">
-          <Text color={C.purple} bold>{found.by === 'claude' ? 'claude grep ' : 'grep '}</Text>
+          <Text color={C.purple} bold>{found.by === 'claude' ? 'claude grep ' : 'search '}</Text>
           <Text color={C.yellow}>{found.pattern}</Text>
           <Text color={C.comment}>{`  in ${tildify(found.root)}`}</Text>
         </Text>
       </Box>
       <Box flexShrink={0} paddingLeft={1}>
-        <Text color={found.error !== '' ? C.red : C.comment}>
-          {found.error !== '' ? 'error'
-            : `${found.hits.length}${found.isTruncated ? '+' : ''} in ${fileCount} file${fileCount === 1 ? '' : 's'}`}
-        </Text>
+        <Text color={found.error !== '' ? C.red : C.comment}>{found.error !== '' ? 'error' : tally}</Text>
       </Box>
     </Box>
   )
@@ -1801,10 +2028,15 @@ const drawSearch = async ($: EngineInterface, e: RenderEvent, width: number, roo
     return [rule, head, <Text color={C.comment} wrap="truncate-end">{found.error !== '' ? found.error : 'no matches'}</Text>]
   }
 
-  type Line = { hit?: Hit; index: number; path: string }
+  // A heading before the name matches and before each file's lines.
+  type Line = { hit?: Hit; index: number; path: string; heading?: string }
   const lines: Line[] = []
   found.hits.forEach((hit, index) => {
-    if (found.hits[index - 1]?.path !== hit.path) lines.push({ index, path: hit.path })
+    const prev = found.hits[index - 1]
+    if (hit.line === 0 && prev === undefined) lines.push({ index, path: '', heading: 'files' })
+    if (hit.line > 0 && (prev === undefined || prev.line === 0 || prev.path !== hit.path)) {
+      lines.push({ index, path: hit.path, heading: relative(hit.path, found.root) })
+    }
     lines.push({ hit, index, path: hit.path })
   })
   const inner = Math.max(1, room - 2)
@@ -1817,20 +2049,326 @@ const drawSearch = async ($: EngineInterface, e: RenderEvent, width: number, roo
     rule,
     head,
     ...shown.map(line => {
-      if (line.hit === undefined) {
-        return <Text color={C.cyan} bold wrap="truncate-end">{relative(line.path, found.root)}</Text>
+      const hit = line.hit
+      if (hit === undefined) {
+        return <Text color={line.path === '' ? C.purple : C.cyan} bold wrap="truncate-end">{line.heading ?? ''}</Text>
       }
       const isCursor = isOn && line.index === found.cursor
+      const rel = relative(hit.path, found.root)
+      const slash = rel.lastIndexOf('/') + 1
+      const label = hit.line === 0
+        ? (
+            <Text wrap="truncate-end">
+              <Text color={C.comment}>{`  ${rel.slice(0, slash)}`}</Text>
+              <Text color={fileColor(rel.slice(slash))} bold>{rel.slice(slash)}</Text>
+            </Text>
+          )
+        : (
+            <Text wrap="truncate-end">
+              <Text color={isCursor ? C.orange : C.comment}>{`  ${String(hit.line).padStart(numberWidth)} `}</Text>
+              <Text color={C.fg} bold={isCursor}>{hit.text}</Text>
+            </Text>
+          )
 
       return (
         <Box width={width} backgroundColor={isCursor ? C.selection : undefined}>
-          <Text wrap="truncate-end">
-            <Text color={isCursor ? C.orange : C.comment}>{`  ${String(line.hit.line).padStart(numberWidth)} `}</Text>
-            <Text color={C.fg} bold={isCursor}>{line.hit.text}</Text>
-          </Text>
+          <Button key={`hit:${line.index}`} label={`${rel}:${hit.line}`} plain onPress={() => void pressHit($, line.index)}>
+            {label}
+          </Button>
         </Box>
       )
     }),
+  ]
+}
+
+// The preview: a file's text read once per change of it, too large or binary
+// files told rather than shown.
+const MAX_PREVIEW_BYTES = 1_000_000
+const MAX_PREVIEW_LINES = 5000
+type Loaded = { lines: string[] | null; why: string }
+const previews = new Map<string, { mtimeMs: number; size: number; loaded: Loaded }>()
+
+const loadPreview = async ($: EngineInterface, path: string): Promise<Loaded> => {
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  if (stat === undefined || stat.kind !== 'file') return { lines: null, why: 'not a file' }
+  const kept = previews.get(path)
+  if (kept !== undefined && kept.mtimeMs === stat.mtimeMs && kept.size === stat.size) return kept.loaded
+  let loaded: Loaded
+  if (stat.size > MAX_PREVIEW_BYTES) {
+    loaded = { lines: null, why: `too large to preview (${Math.round(stat.size / 1024)} KB): e opens it` }
+  } else {
+    const text = await $.fs.read(path).catch(() => undefined)
+    if (typeof text !== 'string') loaded = { lines: null, why: 'could not be read' }
+    else if (text.slice(0, 8000).includes('\u0000')) loaded = { lines: null, why: 'a binary file' }
+    else loaded = { lines: text.replace(/\r/g, '').replace(/\t/g, '  ').split('\n').slice(0, MAX_PREVIEW_LINES), why: '' }
+  }
+  previews.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, loaded })
+  if (previews.size > 40) previews.delete(previews.keys().next().value ?? '')
+
+  return loaded
+}
+
+// Where a preview starts for a search hit: a few lines above it.
+const startLine = (line: number) => Math.max(0, line - 4)
+
+// What the last drawing of the preview held, for d and u.
+let drawn = { path: '', top: 0, total: 0, room: 0 }
+
+const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path)
+
+// A run of text in one style.
+type Seg = {
+  text: string
+  color?: string
+  backgroundColor?: string
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  strikethrough?: boolean
+}
+type Style = Omit<Seg, 'text'>
+// One drawn line, and the source line it came from.
+type Drawn = { segs: Seg[]; src: number }
+
+// Markdown's inline marks: `code`, **bold**, *italic*, ~~struck~~, [links](url).
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(~~[^~]+~~)|(\[[^\]]+\]\([^)]*\))|(\*[^*\s][^*]*\*|\b_[^_\s][^_]*_\b)/g
+const inline = (text: string, base: Style): Seg[] => {
+  const out: Seg[] = []
+  let at = 0
+  for (const found of text.matchAll(INLINE)) {
+    const index = found.index ?? 0
+    if (index > at) out.push({ ...base, text: text.slice(at, index) })
+    const [whole, code, bold, struck, link] = found
+    if (code !== undefined) out.push({ ...base, text: code.slice(1, -1), color: C.orange, backgroundColor: C.cursorLine })
+    else if (bold !== undefined) out.push(...inline(bold.slice(2, -2), { ...base, bold: true }))
+    else if (struck !== undefined) out.push({ ...base, text: struck.slice(2, -2), strikethrough: true, color: C.comment })
+    else if (link !== undefined) out.push({ ...base, text: link.slice(1, link.indexOf('](')), color: C.blue, underline: true })
+    else out.push(...inline(whole.slice(1, -1), { ...base, italic: true }))
+    at = index + whole.length
+  }
+  if (at < text.length) out.push({ ...base, text: text.slice(at) })
+
+  return out
+}
+
+// Breaks a line of runs to `width`, at a space where one is near; lines after
+// the first start with `hang` spaces, under a bullet's text.
+const wrapSegs = (segs: Seg[], width: number, hang: number): Seg[][] => {
+  const chars: { ch: string; style: number }[] = []
+  segs.forEach((seg, style) => { for (const ch of seg.text) chars.push({ ch, style }) })
+  if (chars.length <= width) return [segs]
+  const lines: { ch: string; style: number }[][] = []
+  let rest = chars
+  let room = width
+  while (rest.length > room) {
+    let cut = room
+    const space = rest.slice(0, room + 1).map(one => one.ch).lastIndexOf(' ')
+    if (space > room * 0.5) cut = space
+    lines.push(rest.slice(0, cut))
+    rest = rest.slice(cut).slice(rest[cut]?.ch === ' ' ? 1 : 0)
+    room = Math.max(10, width - hang)
+  }
+  lines.push(rest)
+
+  return lines.map((line, index) => {
+    const out: (Seg & { s: number })[] = []
+    for (const one of line) {
+      const last = out.at(-1)
+      if (last !== undefined && last.s === one.style) last.text += one.ch
+      else out.push({ ...(segs[one.style] ?? { text: '' }), text: one.ch, s: one.style })
+    }
+    const clean: Seg[] = out.map(({ s: _s, ...seg }) => seg)
+
+    return index > 0 && hang > 0 ? [{ text: ' '.repeat(hang) }, ...clean] : clean
+  })
+}
+
+// A markdown file drawn: headings, lists, task boxes, quotes, rules, code
+// blocks and tables, with inline marks; long lines wrapped to `width`.
+const drawMarkdown = (lines: string[], width: number): Drawn[] => {
+  const out: Drawn[] = []
+  const push = (segs: Seg[], src: number, hang = 0) => {
+    for (const one of wrapSegs(segs, width, hang)) out.push({ segs: one, src })
+  }
+  let fence: string | null = null
+  let isFront = lines[0]?.trim() === '---'
+  lines.forEach((line, src) => {
+    if (isFront) {
+      if (src > 0 && line.trim() === '---') isFront = false
+      out.push({ segs: [{ text: line.slice(0, width), color: C.comment, italic: true }], src })
+
+      return
+    }
+    const fenced = /^\s*(```|~~~)(.*)$/.exec(line)
+    if (fenced !== null) {
+      if (fence === null) {
+        fence = fenced[1] ?? '```'
+        const lang = (fenced[2] ?? '').trim()
+        out.push({ segs: [{ text: `┌─ ${lang || 'code'} ${'─'.repeat(Math.max(0, width - lang.length - 6))}`.slice(0, width), color: C.line }], src })
+      } else if (line.trim().startsWith(fence)) {
+        fence = null
+        out.push({ segs: [{ text: `└${'─'.repeat(Math.max(0, width - 1))}`, color: C.line }], src })
+      }
+
+      return
+    }
+    if (fence !== null) {
+      out.push({ segs: [{ text: '│ ', color: C.line }, { text: line.slice(0, Math.max(1, width - 2)), color: C.green }], src })
+
+      return
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+    if (heading !== null) {
+      const level = heading[1]?.length ?? 1
+      const text = (heading[2] ?? '').replace(/\s+#+\s*$/, '')
+      const color = level === 1 ? C.blue : level === 2 ? C.purple : level === 3 ? C.cyan : C.teal
+      const mark = level === 1 ? '█ ' : level === 2 ? '▌ ' : `${'·'.repeat(level - 2)} `
+      if (level <= 2 && out.length > 0 && out.at(-1)?.segs.some(seg => seg.text.trim() !== '')) out.push({ segs: [], src })
+      push([{ text: mark, color }, ...inline(text, { color, bold: true })], src, mark.length)
+      if (level === 1) out.push({ segs: [{ text: '━'.repeat(Math.max(1, Math.min(width, text.length + 2))), color: C.blue }], src })
+
+      return
+    }
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
+      out.push({ segs: [{ text: '─'.repeat(Math.max(1, width)), color: C.line }], src })
+
+      return
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      const isRule = /^\s*\|[\s:|-]+\|\s*$/.test(line)
+      if (isRule) {
+        out.push({ segs: [{ text: line.replace(/[^|]/g, '─').replace(/\|/g, '┼').slice(0, width), color: C.line }], src })
+
+        return
+      }
+      const cells = line.trim().slice(1, -1).split('|')
+      const segs: Seg[] = [{ text: '│', color: C.line }]
+      cells.forEach(cell => segs.push(...inline(cell, { color: C.fg }), { text: '│', color: C.line }))
+      out.push({ segs: wrapSegs(segs, width, 0)[0] ?? segs, src })
+
+      return
+    }
+    const task = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line)
+    if (task !== null) {
+      const indent = task[1] ?? ''
+      const isDone = task[2] !== ' '
+      const box = isDone ? '☑ ' : '☐ '
+      push([
+        { text: indent },
+        { text: box, color: isDone ? C.green : C.yellow, bold: true },
+        ...inline(task[3] ?? '', isDone ? { color: C.comment, strikethrough: true } : { color: C.fg }),
+      ], src, indent.length + box.length)
+
+      return
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line)
+    if (bullet !== null) {
+      const indent = bullet[1] ?? ''
+      const dot = ['• ', '◦ ', '▪ '][Math.floor(indent.length / 2) % 3] ?? '• '
+      push([{ text: indent }, { text: dot, color: C.orange }, ...inline(bullet[2] ?? '', { color: C.fg })], src, indent.length + 2)
+
+      return
+    }
+    const numbered = /^(\s*)(\d+[.)])\s+(.*)$/.exec(line)
+    if (numbered !== null) {
+      const lead = `${numbered[1] ?? ''}${numbered[2] ?? ''} `
+      push([{ text: lead, color: C.orange }, ...inline(numbered[3] ?? '', { color: C.fg })], src, lead.length)
+
+      return
+    }
+    const quote = /^\s*>\s?(.*)$/.exec(line)
+    if (quote !== null) {
+      push([{ text: '▎ ', color: C.purple }, ...inline(quote[1] ?? '', { color: C.comment, italic: true })], src, 2)
+
+      return
+    }
+    if (line.trim() === '') {
+      if (out.length > 0 && out.at(-1)?.segs.length !== 0) out.push({ segs: [], src })
+
+      return
+    }
+    push(inline(line, { color: C.fg }), src)
+  })
+
+  return out
+}
+
+// The preview: a rule and the file's name, then the file around the line to
+// show, markdown drawn unless the person asked for its source. Nothing while
+// no file is under the cursor.
+const drawPreview = async ($: EngineInterface, e: RenderEvent, width: number, room: number) => {
+  const { Box, Text } = $.ui.resolve(e)
+  const target = await previewTarget($)
+  if (target === undefined || room < 3) return []
+  const walking = await read($, explore)
+  const loaded = await loadPreview($, target.path)
+  const name = target.path.slice(target.path.lastIndexOf('/') + 1)
+  const isMd = isMarkdown(target.path) && !walking.isRaw
+  const inner = room - 2
+
+  const head = (detail: string) => (
+    <Box flexDirection="row" justifyContent="space-between" width={width}>
+      <Box flexShrink={1}>
+        <Text wrap="truncate-end">
+          <Text color={C.purple} bold>preview </Text>
+          <Text color={fileColor(name)} bold>{name}</Text>
+        </Text>
+      </Box>
+      <Box flexShrink={0} paddingLeft={1}><Text color={C.comment}>{detail}</Text></Box>
+    </Box>
+  )
+  const rule = <Text color={C.line}>{'─'.repeat(Math.max(1, width))}</Text>
+  if (loaded.lines === null) {
+    drawn = { path: target.path, top: 0, total: 0, room: inner }
+
+    return [rule, head(''), <Text color={C.comment} italic wrap="truncate-end">{loaded.why}</Text>]
+  }
+
+  const src = loaded.lines
+  const numberWidth = String(src.length).length
+  const body: Drawn[] = isMd
+    ? drawMarkdown(src, Math.max(10, width - 1))
+    : src.map((line, index) => ({
+        segs: [
+          { text: `${String(index + 1).padStart(numberWidth)} `, color: index + 1 === target.line ? C.orange : C.line },
+          { text: line, color: C.fg },
+        ],
+        src: index,
+      }))
+  const firstOf = (line: number) => Math.max(0, body.findIndex(one => one.src >= line))
+  const start = walking.preview.path === target.path ? walking.preview.top
+    : target.line > 0 ? firstOf(startLine(target.line) ) : 0
+  const top = Math.min(start, Math.max(0, body.length - inner))
+  drawn = { path: target.path, top, total: body.length, room: inner }
+  const shown = body.slice(top, top + inner)
+  const lastSrc = (shown.at(-1)?.src ?? 0) + 1
+  const headings = isMd ? src.filter(line => /^#{1,6}\s/.test(line)).length : 0
+  const minutes = Math.max(1, Math.round(src.join(' ').split(/\s+/).length / 230))
+  const detail = !isMd ? `${(shown[0]?.src ?? 0) + 1}–${lastSrc} of ${src.length}`
+    : width >= 64 ? `${headings} heading${headings === 1 ? '' : 's'} · ${minutes} min read · m: source`
+      : `${minutes} min · m: source`
+
+  return [
+    rule,
+    head(detail),
+    ...shown.map(line => (
+      <Box width={width} backgroundColor={!isMd && line.src + 1 === target.line ? C.visual : undefined}>
+        <Text wrap="truncate-end">
+          {line.segs.length === 0 ? ' ' : line.segs.map(seg => (
+            <Text
+              color={seg.color}
+              backgroundColor={seg.backgroundColor}
+              bold={seg.bold}
+              italic={seg.italic}
+              underline={seg.underline}
+              strikethrough={seg.strikethrough}
+            >
+              {seg.text}
+            </Text>
+          ))}
+        </Text>
+      </Box>
+    )),
   ]
 }
 
@@ -1867,7 +2405,7 @@ export const register: Register = on => {
     roots.clear()
     await $.command.register({
       name: 'file-tree',
-      description: 'File tree of this folder: /file-tree side, /file-tree band, /file-tree grep <pattern>',
+      description: 'File tree of this folder: /file-tree side, /file-tree band, /file-tree find <text>, /file-tree grep <regex>',
     })
     await $.tool.register({
       name: 'plan',
@@ -1947,6 +2485,16 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'file-tree' }, async ($, e) => {
+    const find = /^(?:find|search)\s+(.+)$/s.exec(e.args.trim())
+    if (find?.[1] !== undefined) {
+      await takeTree($)
+      await findAll($, find[1].trim())
+      const found = await read($, search)
+      await show($, await read($, layout))
+      const names = found?.hits.filter(hit => hit.line === 0).length ?? 0
+
+      return { text: `find ${find[1].trim()}: ${names} file names and ${(found?.hits.length ?? 0) - names} lines in the file-tree pane. Click one to preview it, click again to open it.` }
+    }
     const grep = /^grep\s+(.+)$/s.exec(e.args.trim())
     if (grep?.[1] !== undefined) {
       const walking = await read($, explore)
@@ -1955,7 +2503,7 @@ export const register: Register = on => {
       const found = await read($, search)
       await show($, await read($, layout))
 
-      return { text: `grep ${grep[1]}: ${found?.hits.length ?? 0} lines in the file-tree pane. ctrl+x tab, then j k to walk them, e to open in vim.` }
+      return { text: `grep ${grep[1]}: ${found?.hits.length ?? 0} lines in the file-tree pane. ctrl+x tab, then j k to walk them, e to open it.` }
     }
     const asked = e.args.trim().toLowerCase()
     const current = await read($, layout)
@@ -2038,17 +2586,28 @@ export const register: Register = on => {
     const width = e.props.bodyColumns
     const { last } = await read($, activity)
     const walking = await read($, explore)
+    // While the person browses, the tree, results and preview get the room:
+    // the chats and the git graph stand aside until f follows Claude again.
+    const isBrowsing = walking.root !== null
     const planRows = await drawPlan($, e, width, false)
-    const chatRows = [...(await drawChats($, e, width, false)), ...(await drawHistory($, e, width, false))]
-    const gitRows = await drawGit($, e, width, walking.root ?? last?.root ?? cwd, false)
+    // Browsing, the chats and the prompt history shrink to a line each and
+    // the git graph stands aside; the history opens in full while the cursor
+    // walks it (c).
+    const isCompact = isBrowsing && walking.on !== 'chat'
+    const chatRows = [...(await drawChats($, e, width, isCompact)), ...(await drawHistory($, e, width, isCompact))]
+    const gitRows = isBrowsing ? [] : await drawGit($, e, width, last?.root ?? cwd, false)
     const keyRows = await drawKeys($, e, width, e.props.isFocused)
     // The key row wraps: as many lines as its buttons fill.
     const keyWidth = KEYS.reduce((sum, one) => sum + one.label.length + 3, 0) + 2 * (KEYS.length - 1)
     const keyHeight = keyRows.length + (e.props.isFocused ? Math.ceil(keyWidth / Math.max(1, width)) - 1 : 0)
     const room = e.props.scroll.bodyRows - planRows.length - chatRows.length - gitRows.length - keyHeight
-    const share = walking.on === 'search' ? SEARCH_SHARE_ON : SEARCH_SHARE
+    const hasPreview = (await previewTarget($)) !== undefined
+    const hasSearch = (await read($, search)) !== null
+    const previewShare = hasPreview ? (hasSearch ? 0.4 : 0.5) : 0
+    const previewRows = hasPreview ? await drawPreview($, e, width, Math.floor(room * previewShare)) : []
+    const share = hasPreview ? 0.3 : walking.on === 'search' ? SEARCH_SHARE_ON : SEARCH_SHARE
     const searchRows = await drawSearch($, e, width, Math.floor(room * share))
-    const { header, view, lines } = await drawTree($, e, width, room - searchRows.length)
+    const { header, view, lines } = await drawTree($, e, width, room - searchRows.length - previewRows.length)
 
     return (
       <Box flexDirection="column" width={width}>
@@ -2058,6 +2617,7 @@ export const register: Register = on => {
         {view}
         {lines}
         {searchRows}
+        {previewRows}
         {gitRows}
         {keyRows}
       </Box>

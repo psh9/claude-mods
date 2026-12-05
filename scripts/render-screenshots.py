@@ -28,6 +28,7 @@ TITLES = {
     "pane": "Files",
     "follow": "Files",
     "band": "above the prompt",
+    "preview": "Files",
 }
 
 
